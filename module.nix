@@ -1,0 +1,322 @@
+{ config, lib, pkgs, ... }:
+let
+  cfg = config.services.lanIsolation;
+
+  ruleType = lib.types.submodule {
+    options = {
+      mac = lib.mkOption {
+        type = lib.types.str;
+        description = "Source MAC address allowed at L2.";
+      };
+      ip = lib.mkOption {
+        type = lib.types.str;
+        description = "Source IP address or CIDR allowed at L3.";
+      };
+      protocol = lib.mkOption {
+        type = lib.types.enum [ "tcp" "udp" ];
+        default = "tcp";
+        description = "Transport protocol of the inbound rule.";
+      };
+      sourcePort = lib.mkOption {
+        type = lib.types.nullOr lib.types.port;
+        default = null;
+        description = "Remote source port to match; null means any.";
+      };
+      destinationPort = lib.mkOption {
+        type = lib.types.port;
+        description = "Local destination port on this host.";
+      };
+    };
+  };
+
+  isV6 = rule: lib.hasInfix ":" rule.ip;
+
+  mkIsolation = index: iface: rules:
+    let
+      inChain = "laniso${toString index}-in";
+      outChain = "laniso${toString index}-out";
+      table = "laniso${toString index}";
+      extraMacs = lib.concatStringsSep " " (map (rule: rule.mac) rules);
+
+      inRules = lib.concatMapStrings (rule:
+        let
+          sport = lib.optionalString (rule.sourcePort != null)
+            " --sport ${toString rule.sourcePort}";
+          cmd = if isV6 rule then "ip6tables" else "iptables";
+        in ''
+          ${cmd} -w -A ${inChain} -s ${lib.escapeShellArg rule.ip} -p ${rule.protocol}${sport} --dport ${toString rule.destinationPort} -m conntrack --ctstate NEW -j RETURN
+        '') rules;
+
+      outRules = lib.concatMapStrings (rule:
+        let cmd = if isV6 rule then "ip6tables" else "iptables";
+        in ''
+          ${cmd} -w -A ${outChain} -d ${lib.escapeShellArg rule.ip} -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+        '') rules;
+
+      ndOutRules = lib.concatMapStrings (rule:
+        lib.optionalString (isV6 rule) (lib.concatMapStrings (ndtype: ''
+          ip6tables -w -A ${outChain} -d ${lib.escapeShellArg rule.ip} -p icmpv6 --icmpv6-type ${toString ndtype} -j RETURN
+        '') [ 133 134 135 136 ])) rules;
+
+      arpAllow = lib.concatMapStrings (rule:
+        lib.optionalString (!(isV6 rule)) ''
+          ether type arp arp operation reply arp daddr ip == ${rule.ip} accept
+        '') rules;
+    in
+    pkgs.writeShellScript "lan-isolation-${toString index}" ''
+      export PATH=${lib.makeBinPath [ pkgs.iproute2 pkgs.iptables pkgs.nftables pkgs.iputils pkgs.coreutils pkgs.gnused ]}:$PATH
+      set -eu
+      iface=${iface}
+      in_chain=${inChain}
+      out_chain=${outChain}
+      table=${table}
+
+      for cmd in iptables ip6tables; do
+        $cmd -w -N "$in_chain" 2>/dev/null || true
+        $cmd -w -F "$in_chain"
+        $cmd -w -N "$out_chain" 2>/dev/null || true
+        $cmd -w -F "$out_chain"
+      done
+
+      # Rebuild the L2 table below; the gateway MACs are resolved after this.
+      ${pkgs.nftables}/bin/nft delete table netdev "$table" 2>/dev/null || true
+
+      gw4=$(${pkgs.iproute2}/bin/ip -4 route show default dev "$iface" \
+        | sed -n 's/.* via \([^ ]*\).*/\1/p' | head -n 1)
+      gw6=$(${pkgs.iproute2}/bin/ip -6 route show default dev "$iface" \
+        | sed -n 's/.* via \([^ ]*\).*/\1/p' | sed 's/%.*//' | head -n 1)
+
+      # Resolve the gateway MACs. A ping is only used to provoke ARP/ND; the
+      # MAC is read back from the neighbour table.
+      mac4=""
+      mac6=""
+      if [ -n "$gw4" ]; then
+        mac4=$(${pkgs.iproute2}/bin/ip -4 neigh show dev "$iface" \
+          | sed -n "s/^$gw4 .*lladdr \([0-9a-fA-F:]*\).*/\1/p" | head -n 1)
+        if [ -z "$mac4" ]; then
+          ping -c 1 -W 1 -I "$iface" "$gw4" >/dev/null 2>&1 || true
+          mac4=$(${pkgs.iproute2}/bin/ip -4 neigh show dev "$iface" \
+            | sed -n "s/^$gw4 .*lladdr \([0-9a-fA-F:]*\).*/\1/p" | head -n 1)
+        fi
+      fi
+      if [ -n "$gw6" ]; then
+        mac6=$(${pkgs.iproute2}/bin/ip -6 neigh show dev "$iface" \
+          | sed -n "s/^$gw6 .*lladdr \([0-9a-fA-F:]*\).*/\1/p" | head -n 1)
+        if [ -z "$mac6" ]; then
+          ping -6 -c 1 -W 1 -I "$iface" "$gw6" >/dev/null 2>&1 || true
+          mac6=$(${pkgs.iproute2}/bin/ip -6 neigh show dev "$iface" \
+            | sed -n "s/^$gw6 .*lladdr \([0-9a-fA-F:]*\).*/\1/p" | head -n 1)
+        fi
+      fi
+
+      full_l2=1
+      [ -n "$gw4$gw6" ] || full_l2=0
+      if [ -n "$gw4" ] && [ -z "$mac4" ]; then full_l2=0; fi
+      if [ -n "$gw6" ] && [ -z "$mac6" ]; then full_l2=0; fi
+      macs=""
+      for mac in "$mac4" "$mac6" ${extraMacs}; do
+        [ -n "$mac" ] || continue
+        case " $macs " in
+          *" $mac "*) ;;
+          *)
+            if [ -n "$macs" ]; then macs="$macs $mac"; else macs="$mac"; fi
+            ;;
+        esac
+      done
+
+      # Inbound: only the gateway may initiate L3 traffic, plus the configured
+      # exception rules. DHCP and IPv6 neighbour discovery have to work before
+      # the gateway is known, so they stay accepted.
+      iptables -w -A "$in_chain" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+      ip6tables -w -A "$in_chain" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+      iptables -w -A "$in_chain" ! -i "$iface" -j RETURN
+      ip6tables -w -A "$in_chain" ! -i "$iface" -j RETURN
+      iptables -w -A "$in_chain" -p udp --sport 67 --dport 68 -j RETURN
+      ip6tables -w -A "$in_chain" -p udp --sport 547 --dport 546 -j RETURN
+      for ndtype in 133 134 135 136; do
+        ip6tables -w -A "$in_chain" -p icmpv6 --icmpv6-type "$ndtype" -j RETURN
+      done
+      if [ -n "$gw4" ]; then
+        iptables -w -A "$in_chain" -s "$gw4" -j RETURN
+      fi
+      if [ -n "$gw6" ]; then
+        ip6tables -w -A "$in_chain" -s "$gw6" -j RETURN
+      fi
+      ${inRules}
+      iptables -w -A "$in_chain" -j DROP
+      ip6tables -w -A "$in_chain" -j DROP
+
+      # Outbound: the gateway and internet routes are allowed; every direct
+      # destination in an on-link prefix is dropped. The configured exception
+      # IPs are allowed to answer (established/related only).
+      iptables -w -A "$out_chain" ! -o "$iface" -j RETURN
+      ip6tables -w -A "$out_chain" ! -o "$iface" -j RETURN
+      iptables -w -A "$out_chain" -d 224.0.0.0/4 -j DROP
+      ip6tables -w -A "$out_chain" -d ff02::1/128 -j RETURN
+      ip6tables -w -A "$out_chain" -d ff02::2/128 -j RETURN
+      ip6tables -w -A "$out_chain" -d ff02::16/128 -j RETURN
+      ip6tables -w -A "$out_chain" -d ff02::1:2/128 -j RETURN
+      ip6tables -w -A "$out_chain" -d ff02::1:ff00:0/104 -j RETURN
+      ip6tables -w -A "$out_chain" -d ff00::/8 -j DROP
+      if [ -n "$gw4" ]; then
+        iptables -w -A "$out_chain" -d "$gw4" -j RETURN
+      fi
+      if [ -n "$gw6" ]; then
+        ip6tables -w -A "$out_chain" -d "$gw6" -j RETURN
+      fi
+      ${outRules}
+      ${ndOutRules}
+      ip6tables -w -A "$out_chain" -d fe80::/10 -j DROP
+
+      # L2: only the gateway and the exception MACs may exchange unicast
+      # frames with us. Broadcast/multicast still arrives (ARP/ND).
+      if [ "$full_l2" = 1 ]; then
+        ${pkgs.nftables}/bin/nft -f - <<EOF
+table netdev $table {
+  chain ingress {
+    type filter hook ingress device "$iface" priority filter;
+    meta pkttype { broadcast, multicast } accept
+    ether saddr != { $macs } drop
+  }
+  chain egress {
+    type filter hook egress device "$iface" priority filter;
+    meta pkttype { broadcast, multicast } accept
+    ether daddr != { $macs } drop
+  }
+}
+EOF
+      elif [ -n "$gw4" ]; then
+        ${pkgs.nftables}/bin/nft -f - <<EOF
+table netdev $table {
+  chain egress {
+    type filter hook egress device "$iface" priority filter;
+    ${arpAllow}
+    ether type arp arp operation reply arp daddr ip != $gw4 drop
+  }
+}
+EOF
+      fi
+
+      while read -r net rest; do
+        [ -n "$net" ] || continue
+        iptables -w -A "$out_chain" -d "$net" -j DROP
+      done < <(${pkgs.iproute2}/bin/ip -4 route show dev "$iface" scope link)
+
+      while read -r net rest; do
+        [ -n "$net" ] || continue
+        case "$net" in
+          default|ff00::/8|fe80::*) continue ;;
+        esac
+        case " $rest " in
+          *" via "*) continue ;;
+        esac
+        ip6tables -w -A "$out_chain" -d "$net" -j DROP
+      done < <(${pkgs.iproute2}/bin/ip -6 route show dev "$iface")
+
+      for cmd in iptables ip6tables; do
+        $cmd -w -D nixos-fw -j "$in_chain" 2>/dev/null || true
+        $cmd -w -I nixos-fw 1 -j "$in_chain"
+        $cmd -w -D OUTPUT -j "$out_chain" 2>/dev/null || true
+        $cmd -w -I OUTPUT 1 -j "$out_chain"
+      done
+    '';
+
+  cleanup = pkgs.writeShellScript "lan-isolation-cleanup" ''
+    export PATH=${lib.makeBinPath [ pkgs.iptables pkgs.nftables pkgs.coreutils pkgs.gnused ]}:$PATH
+    set -eu
+
+    ${pkgs.nftables}/bin/nft list tables 2>/dev/null \
+      | sed -n 's/^table netdev \(laniso[0-9][0-9]*\)$/\1/p' \
+      | while read -r table; do
+          ${pkgs.nftables}/bin/nft delete table netdev "$table" 2>/dev/null || true
+        done
+
+    for cmd in iptables ip6tables; do
+      $cmd -w -S 2>/dev/null \
+        | sed -n 's/^-N \(laniso[0-9][0-9]*-in\)$/\1/p' \
+        | while read -r chain; do
+            $cmd -w -D nixos-fw -j "$chain" 2>/dev/null || true
+            $cmd -w -F "$chain" 2>/dev/null || true
+            $cmd -w -X "$chain" 2>/dev/null || true
+          done
+      $cmd -w -S 2>/dev/null \
+        | sed -n 's/^-N \(laniso[0-9][0-9]*-out\)$/\1/p' \
+        | while read -r chain; do
+            $cmd -w -D OUTPUT -j "$chain" 2>/dev/null || true
+            $cmd -w -F "$chain" 2>/dev/null || true
+            $cmd -w -X "$chain" 2>/dev/null || true
+          done
+    done
+
+    # Clean up the artifact names used by the in-tree module before this
+    # code was extracted into its own flake.
+    ${pkgs.nftables}/bin/nft delete table netdev nexos_wired_l2 2>/dev/null || true
+    for cmd in iptables ip6tables; do
+      $cmd -w -D nixos-fw -j nexos-wired-in 2>/dev/null || true
+      $cmd -w -D OUTPUT -j nexos-wired-out 2>/dev/null || true
+      $cmd -w -F nexos-wired-in 2>/dev/null || true
+      $cmd -w -X nexos-wired-in 2>/dev/null || true
+      $cmd -w -F nexos-wired-out 2>/dev/null || true
+      $cmd -w -X nexos-wired-out 2>/dev/null || true
+    done
+  '';
+
+  interfaces = lib.attrNames cfg.interfaces;
+  isolations = lib.imap0
+    (index: iface: mkIsolation index iface cfg.interfaces.${iface})
+    interfaces;
+in
+{
+  options.services.lanIsolation = {
+    enable = lib.mkEnableOption "per-interface LAN isolation with L2/L3 exception rules";
+
+    interfaces = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.listOf ruleType);
+      default = { };
+      description = ''
+        Interfaces to isolate from the rest of the LAN. The attribute name is
+        the interface name; every listed interface is isolated, even when its
+        rule list is empty (then only the gateway is allowed). Each rule
+        allows L2 frames from the MAC, and new L3 connections from the IP to
+        the local destination port, optionally matching the source port.
+        Replies pass statefully; new outbound connections stay blocked.
+      '';
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = config.networking.firewall.enable;
+        message = "services.lanIsolation requires networking.firewall.enable = true.";
+      }
+      {
+        assertion =
+          !(config.networking.firewall ? backend)
+          || config.networking.firewall.backend == "iptables";
+        message = "services.lanIsolation currently requires the iptables firewall backend.";
+      }
+    ];
+
+    networking.firewall.extraCommands = ''
+      ${cleanup}
+      ${lib.concatMapStrings (s: "${s}\n") isolations}
+    '';
+    networking.firewall.extraStopCommands = "${cleanup}";
+
+    # Refresh the rules after DHCP/RA changes. The gateway MAC and the
+    # on-link prefixes are discovered while the interface is up.
+    networking.networkmanager.dispatcherScripts = [
+      {
+        type = "basic";
+        source = pkgs.writeShellScript "lan-isolation-refresh" ''
+          case "''${2:-}" in
+            up | down | dhcp4-change | dhcp6-change | connectivity-change)
+              ${config.systemd.package}/bin/systemctl --no-block reload firewall.service
+              ;;
+          esac
+        '';
+      }
+    ];
+  };
+}
