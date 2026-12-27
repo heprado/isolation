@@ -31,7 +31,7 @@ let
 
   isV6 = rule: lib.hasInfix ":" rule.ip;
 
-  mkBlacklist = index: iface: rules:
+  mkAllowlist = index: iface: rules:
     let
       inChain = "laniso${toString index}-in";
       outChain = "laniso${toString index}-out";
@@ -221,7 +221,7 @@ EOF
       done
     '';
 
-  mkWhitelist = index: iface: rules:
+  mkDenylist = index: iface: rules:
     let
       inChain = "laniso${toString index}-in";
       table = "laniso${toString index}";
@@ -256,7 +256,7 @@ EOF
       iptables -w -A "$in_chain" ! -i "$iface" -j RETURN
       ip6tables -w -A "$in_chain" ! -i "$iface" -j RETURN
 
-      # Whitelist: everything is allowed, then the configured rules remove
+      # Denylist: everything is allowed, then the configured rules remove
       # the listed permissions.
       ${denyRules}
       iptables -w -A "$in_chain" -j ACCEPT
@@ -329,9 +329,9 @@ EOF
   isolations = lib.imap0
     (index: iface:
       let rules = cfg.interfaces.${iface}; in
-      if cfg.mode == "whitelist"
-      then mkWhitelist index iface rules
-      else mkBlacklist index iface rules)
+      if cfg.mode == "denylist"
+      then mkDenylist index iface rules
+      else mkAllowlist index iface rules)
     interfaces;
 in
 {
@@ -339,16 +339,16 @@ in
     enable = lib.mkEnableOption "per-interface LAN policy with L2/L3 rules";
 
     mode = lib.mkOption {
-      type = lib.types.enum [ "blacklist" "whitelist" ];
-      default = "blacklist";
+      type = lib.types.enum [ "allowlist" "denylist" ];
+      default = "allowlist";
       description = ''
         How the rules in {option}`services.lanIsolation.interfaces` are
         interpreted.
 
-        `blacklist`: the interface is isolated to the gateway by default and
+        `allowlist`: the interface is isolated to the gateway by default and
         each rule allows its MAC/IP/ports.
 
-        `whitelist`: the interface allows everything by default and each rule
+        `denylist`: the interface allows everything by default and each rule
         denies its MAC/IP/ports.
       '';
     };
@@ -358,9 +358,9 @@ in
       default = { };
       description = ''
         Interfaces governed by {option}`services.lanIsolation.mode`. The
-        attribute name is the interface name. In blacklist mode every listed
+        attribute name is the interface name. In allowlist mode every listed
         interface is isolated even when its rule list is empty (then only the
-        gateway is allowed); in whitelist mode an empty list leaves the
+        gateway is allowed); in denylist mode an empty list leaves the
         interface open. Each rule matches an L2 source MAC and a new L3
         connection from an IP to a local destination port, optionally matching
         the source port.

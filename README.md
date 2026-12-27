@@ -2,16 +2,16 @@
 
 A NixOS module for per-interface L2/L3 LAN rules with two modes:
 
-- **blacklist (default):** everything is blocked; the configured rules allow
+- **allowlist (default):** everything is blocked; the configured rules allow
   specific source MACs/IPs and local ports. The default interface policy is
   the gateway-only isolation described below.
-- **whitelist:** everything is allowed; the configured rules remove/deny
+- **denylist:** everything is allowed; the configured rules remove/deny
   specific source MACs/IPs and local ports.
 
 Rules are described by source MAC, source IP, protocol, optional source port
 and local destination port.
 
-In **blacklist** mode, for each configured interface:
+In **allowlist** mode, for each configured interface:
 
 - **L2:** unicast frames are accepted only from the gateway MAC and the MACs
   listed in rules. Broadcast and multicast (ARP, IPv6 ND) still arrive;
@@ -23,13 +23,13 @@ In **blacklist** mode, for each configured interface:
 - Every interface key in `services.lanIsolation.interfaces` is isolated, even
   when its rule list is empty. Omitting an interface leaves it untouched.
 
-In **whitelist** mode, for each configured interface:
+In **denylist** mode, for each configured interface:
 
 - **L2:** frames to/from the MACs in the rules are dropped; all other unicast,
   broadcast and multicast traffic is allowed.
 - **L3:** new connections from a rule's IP to its configured protocol/ports
   are dropped; everything else is allowed. The rule matches the same fields
-  as in blacklist mode.
+  as in allowlist mode.
 - The normal NixOS firewall on that interface is bypassed (accepted), except
   for the deny rules.
 
@@ -39,11 +39,11 @@ In **whitelist** mode, for each configured interface:
   backend. The module currently uses `networking.firewall.extraCommands` and
   the `nixos-fw` chain; it is not compatible with the nftables or firewalld
   backends.
-- NetworkManager is recommended for **blacklist** mode: a dispatcher reloads
+- NetworkManager is recommended for **allowlist** mode: a dispatcher reloads
   the firewall on `up`, `down`, `dhcp4-change`, `dhcp6-change` and
   `connectivity-change` so the gateway MAC and on-link prefixes are discovered
   after the network comes up. Without NetworkManager, reload the firewall
-  manually after network changes. Whitelist rules are static and do not need
+  manually after network changes. Denylist rules are static and do not need
   gateway discovery, although the dispatcher is harmless.
 
 ## Usage
@@ -62,7 +62,7 @@ Add the flake input and module to a NixOS configuration:
         {
           services.lanIsolation = {
             enable = true;
-            mode = "blacklist"; # or "whitelist"
+            mode = "allowlist"; # or "denylist"
             interfaces = import ./lan-exceptions.nix;
           };
         }
@@ -88,8 +88,8 @@ Add the flake input and module to a NixOS configuration:
 }
 ```
 
-In blacklist mode an empty list still isolates that interface with only the
-gateway allowed. In whitelist mode an empty list leaves it open.
+In allowlist mode an empty list still isolates that interface with only the
+gateway allowed. In denylist mode an empty list leaves it open.
 
 ## Rule semantics
 
@@ -100,9 +100,9 @@ A rule matches:
   the local `destinationPort`; if `sourcePort` is not `null`, the remote
   source port must match too.
 
-In blacklist mode a match is allowed; in whitelist mode a match is dropped.
+In allowlist mode a match is allowed; in denylist mode a match is dropped.
 The L3 rule uses conntrack `NEW`, so replies to connections allowed in
-blacklist mode pass via `ESTABLISHED,RELATED`. In whitelist mode the L2 MAC
+allowlist mode pass via `ESTABLISHED,RELATED`. In denylist mode the L2 MAC
 deny blocks the host in both directions.
 
 ## Goals and limitations
@@ -124,7 +124,7 @@ The flake has NixOS VM tests for both modes:
 
 ```bash
 nix build .#checks.x86_64-linux.lan-isolation
-nix build .#checks.x86_64-linux.lan-isolation-whitelist
+nix build .#checks.x86_64-linux.lan-isolation-denylist
 ```
 
 ## License

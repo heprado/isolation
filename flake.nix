@@ -143,8 +143,8 @@
             '';
           };
 
-          lan-isolation-whitelist = pkgs.testers.runNixOSTest {
-            name = "lan-isolation-whitelist";
+          lan-isolation-denylist = pkgs.testers.runNixOSTest {
+            name = "lan-isolation-denylist";
             nodes = {
               laptop = { config, pkgs, ... }: {
                 imports = [ self.nixosModules.default ];
@@ -157,7 +157,7 @@
                 };
                 services.lanIsolation = {
                   enable = true;
-                  mode = "whitelist";
+                  mode = "denylist";
                   interfaces = {
                     "enp12s0" = [
                       {
@@ -204,7 +204,7 @@
               peer.succeed("! timeout 1 busybox wget -q -O /dev/null http://10.20.0.2:8081/")
               peer.succeed("! ip neigh show dev enp12s0 | grep -q '10.20.0.2.*lladdr'")
 
-              # Remove L2 so ARP resolves; 8081 is allowed by the whitelist
+              # Remove L2 so ARP resolves; 8081 is allowed by the denylist
               # default, 8080 is denied by the rule.
               laptop.succeed("nft delete table netdev laniso0")
               peer.succeed("ip neigh del 10.20.0.2 dev enp12s0 || true")
