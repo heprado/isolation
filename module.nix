@@ -285,6 +285,57 @@ EOF
       done
     '';
 
+  allowedEgress = pkgs.writeShellScript "lan-isolation-egress" ''
+    export PATH=${lib.makeBinPath [ pkgs.glibc.getent pkgs.iptables pkgs.coreutils ]}:$PATH
+    set -eu
+    chain=laniso-egress
+
+    for cmd in iptables ip6tables; do
+      $cmd -w -N "$chain" 2>/dev/null || true
+      $cmd -w -F "$chain"
+    done
+
+    # Keep local access, existing flows and the network plumbing alive.
+    for cmd in iptables ip6tables; do
+      $cmd -w -A "$chain" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+      $cmd -w -A "$chain" -o lo -j RETURN
+    done
+    iptables -w -A "$chain" -p udp --dport 53 -j RETURN
+    iptables -w -A "$chain" -p tcp --dport 53 -j RETURN
+    iptables -w -A "$chain" -p udp --dport 853 -j RETURN
+    iptables -w -A "$chain" -p tcp --dport 853 -j RETURN
+    iptables -w -A "$chain" -p udp --sport 68 --dport 67 -j RETURN
+    ip6tables -w -A "$chain" -p udp --dport 53 -j RETURN
+    ip6tables -w -A "$chain" -p tcp --dport 53 -j RETURN
+    ip6tables -w -A "$chain" -p udp --dport 853 -j RETURN
+    ip6tables -w -A "$chain" -p tcp --dport 853 -j RETURN
+    ip6tables -w -A "$chain" -p udp --sport 546 --dport 547 -j RETURN
+    ip6tables -w -A "$chain" -p ipv6-icmp -d fe80::/10 -j RETURN
+    ip6tables -w -A "$chain" -p ipv6-icmp -d ff02::/16 -j RETURN
+
+    # Resolve the allowlist at firewall-reload time. FQDNs are exact names;
+    # subdomains and CDNs have to be listed in the configuration.
+    for name in ${lib.concatStringsSep " " (map lib.escapeShellArg cfg.allowedFqdns)}; do
+      addrs=$(${pkgs.coreutils}/bin/timeout 5 ${pkgs.glibc.getent}/bin/getent ahosts "$name" 2>/dev/null \
+        | ${pkgs.coreutils}/bin/cut -d' ' -f1 | ${pkgs.coreutils}/bin/sort -u || true)
+      printf '%s\n' "$addrs" | while read -r addr rest; do
+        [ -n "$addr" ] || continue
+        case "$addr" in
+          *:*) ip6tables -w -A "$chain" -d "$addr" -j RETURN ;;
+          *) iptables -w -A "$chain" -d "$addr" -j RETURN ;;
+        esac
+      done
+    done
+
+    iptables -w -A "$chain" -j DROP
+    ip6tables -w -A "$chain" -j DROP
+
+    for cmd in iptables ip6tables; do
+      $cmd -w -D OUTPUT -j "$chain" 2>/dev/null || true
+      $cmd -w -I OUTPUT 1 -j "$chain"
+    done
+  '';
+
   cleanup = pkgs.writeShellScript "lan-isolation-cleanup" ''
     export PATH=${lib.makeBinPath [ pkgs.iptables pkgs.nftables pkgs.coreutils pkgs.gnused ]}:$PATH
     set -eu
@@ -310,6 +361,9 @@ EOF
             $cmd -w -F "$chain" 2>/dev/null || true
             $cmd -w -X "$chain" 2>/dev/null || true
           done
+      $cmd -w -D OUTPUT -j laniso-egress 2>/dev/null || true
+      $cmd -w -F laniso-egress 2>/dev/null || true
+      $cmd -w -X laniso-egress 2>/dev/null || true
     done
 
     # Clean up the artifact names used by the in-tree module before this
@@ -364,6 +418,18 @@ in
       '';
     };
 
+    allowedFqdns = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = ''
+        Exact FQDNs allowed by a host-wide default-deny egress policy. When
+        non-empty, outbound IPv4/IPv6 traffic is dropped unless it is
+        loopback, DNS, DHCP/ND, established/related, or to an address resolved
+        from one of these names. Subdomains and required CDNs must be listed
+        individually. Do not combine with `blockedFqdns`.
+      '';
+    };
+
     interfaces = lib.mkOption {
       type = lib.types.attrsOf (lib.types.listOf ruleType);
       default = { };
@@ -400,11 +466,16 @@ in
           || config.networking.firewall.backend == "iptables";
         message = "services.lanIsolation currently requires the iptables firewall backend.";
       }
+      {
+        assertion = cfg.allowedFqdns == [ ] || cfg.blockedFqdns == [ ];
+        message = "services.lanIsolation: use either allowedFqdns or blockedFqdns, not both.";
+      }
     ];
 
     networking.firewall.extraCommands = ''
       ${cleanup}
       ${lib.concatMapStrings (s: "${s}\n") isolations}
+      ${lib.optionalString (cfg.allowedFqdns != [ ]) "${allowedEgress}\n"}
     '';
     networking.firewall.extraStopCommands = "${cleanup}";
 

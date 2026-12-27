@@ -1,5 +1,5 @@
 {
-  description = "NixOS per-interface LAN isolation with allowlist/denylist rules and FQDN blocking";
+  description = "NixOS per-interface LAN isolation with FQDN blocking and egress allowlist";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -50,8 +50,26 @@
               }
             ];
           };
+          allowedEvaluated = nixpkgs.lib.nixosSystem {
+            inherit system;
+            modules = [
+              self.nixosModules.default
+              {
+                networking.firewall.backend = "iptables";
+                services.lanIsolation = {
+                  enable = true;
+                  allowedFqdns = [ "example.com" ];
+                };
+                system.stateVersion = "24.05";
+              }
+            ];
+          };
         in
         {
+          egress-eval = pkgs.writeText
+            "lan-isolation-egress-extra-commands"
+            allowedEvaluated.config.networking.firewall.extraCommands;
+
           fqdn-hosts = pkgs.runCommand "lan-isolation-fqdn-hosts" { } ''
             cat ${nixpkgs.lib.concatStringsSep " " evaluated.config.networking.hostFiles} > $out
             grep -qx '0.0.0.0 example.com' $out

@@ -30,6 +30,37 @@ wildcard support, so subdomains (and CDNs used by the site) must be listed
 individually. It does not stop applications that use a hardcoded IP or bypass
 the system resolver.
 
+## Egress allowlist / default deny
+
+`services.lanIsolation.allowedFqdns` turns on a host-wide default-deny egress
+policy. When it is non-empty, outbound IPv4/IPv6 traffic is dropped except:
+
+- loopback;
+- already established/related flows;
+- DNS (UDP/TCP 53 and 853);
+- DHCP and IPv6 neighbour discovery;
+- addresses resolved from the listed FQDNs at firewall-reload time.
+
+```nix
+services.lanIsolation.allowedFqdns = [
+  "github.com"
+  "api.github.com"
+  "deepseek.com"
+  "api.deepseek.com"
+];
+```
+
+Names are exact; `/etc/hosts`-style wildcards do not exist, so subdomains and
+needed CDNs must be listed. The resolved addresses are refreshed on firewall
+reload. This is an IP allowlist, not a true per-domain proxy: CDN/shared IPs
+can allow more than the named sites. Applications using literal IPs are
+subject to the same IP allowlist.
+
+Do not combine `allowedFqdns` with `blockedFqdns`; the module asserts against
+that. Enabling this policy also blocks traffic NixOS may otherwise need (for
+example `cache.nixos.org`); list such infrastructure FQDNs explicitly if you
+need it.
+
 In **allowlist** mode, for each configured interface:
 
 - **L2:** unicast frames are accepted only from the gateway MAC and the MACs
