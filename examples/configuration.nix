@@ -10,6 +10,7 @@
 
   services.lanIsolation = {
     enable = true;
+    mode = "blacklist"; # or "whitelist"
     interfaces = import ./lan-exceptions.nix;
   };
 }

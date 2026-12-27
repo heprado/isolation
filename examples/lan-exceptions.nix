@@ -1,5 +1,6 @@
 # Example services.lanIsolation.interfaces value.
-# Every key here is an isolated interface; an empty list means gateway only.
+# Every key here is a configured interface. In blacklist mode an empty list
+# means gateway only; in whitelist mode an empty list leaves it open.
 {
   "enp12s0" = [
     # {

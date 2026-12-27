@@ -6,11 +6,11 @@ let
     options = {
       mac = lib.mkOption {
         type = lib.types.str;
-        description = "Source MAC address allowed at L2.";
+        description = "Source MAC address matched by the rule.";
       };
       ip = lib.mkOption {
         type = lib.types.str;
-        description = "Source IP address or CIDR allowed at L3.";
+        description = "Source IP address or CIDR matched by the rule.";
       };
       protocol = lib.mkOption {
         type = lib.types.enum [ "tcp" "udp" ];
@@ -24,14 +24,14 @@ let
       };
       destinationPort = lib.mkOption {
         type = lib.types.port;
-        description = "Local destination port on this host.";
+        description = "Local destination port matched by the rule.";
       };
     };
   };
 
   isV6 = rule: lib.hasInfix ":" rule.ip;
 
-  mkIsolation = index: iface: rules:
+  mkBlacklist = index: iface: rules:
     let
       inChain = "laniso${toString index}-in";
       outChain = "laniso${toString index}-out";
@@ -221,6 +221,70 @@ EOF
       done
     '';
 
+  mkWhitelist = index: iface: rules:
+    let
+      inChain = "laniso${toString index}-in";
+      table = "laniso${toString index}";
+      macs = lib.concatStringsSep " " (map (rule: rule.mac) rules);
+
+      denyRules = lib.concatMapStrings (rule:
+        let
+          sport = lib.optionalString (rule.sourcePort != null)
+            " --sport ${toString rule.sourcePort}";
+          cmd = if isV6 rule then "ip6tables" else "iptables";
+        in ''
+          ${cmd} -w -A ${inChain} -s ${lib.escapeShellArg rule.ip} -p ${rule.protocol}${sport} --dport ${toString rule.destinationPort} -m conntrack --ctstate NEW -j DROP
+        '') rules;
+    in
+    pkgs.writeShellScript "lan-isolation-${toString index}" ''
+      export PATH=${lib.makeBinPath [ pkgs.iptables pkgs.nftables pkgs.coreutils pkgs.gnused ]}:$PATH
+      set -eu
+      iface=${iface}
+      in_chain=${inChain}
+      table=${table}
+      macs=${macs}
+
+      for cmd in iptables ip6tables; do
+        $cmd -w -N "$in_chain" 2>/dev/null || true
+        $cmd -w -F "$in_chain"
+      done
+
+      ${pkgs.nftables}/bin/nft delete table netdev "$table" 2>/dev/null || true
+
+      # Only this interface is managed; other interfaces continue through
+      # the normal NixOS firewall.
+      iptables -w -A "$in_chain" ! -i "$iface" -j RETURN
+      ip6tables -w -A "$in_chain" ! -i "$iface" -j RETURN
+
+      # Whitelist: everything is allowed, then the configured rules remove
+      # the listed permissions.
+      ${denyRules}
+      iptables -w -A "$in_chain" -j ACCEPT
+      ip6tables -w -A "$in_chain" -j ACCEPT
+
+      if [ -n "$macs" ]; then
+        ${pkgs.nftables}/bin/nft -f - <<EOF
+table netdev $table {
+  chain ingress {
+    type filter hook ingress device "$iface" priority filter;
+    meta pkttype { broadcast, multicast } accept
+    ether saddr { $macs } drop
+  }
+  chain egress {
+    type filter hook egress device "$iface" priority filter;
+    meta pkttype { broadcast, multicast } accept
+    ether daddr { $macs } drop
+  }
+}
+EOF
+      fi
+
+      for cmd in iptables ip6tables; do
+        $cmd -w -D nixos-fw -j "$in_chain" 2>/dev/null || true
+        $cmd -w -I nixos-fw 1 -j "$in_chain"
+      done
+    '';
+
   cleanup = pkgs.writeShellScript "lan-isolation-cleanup" ''
     export PATH=${lib.makeBinPath [ pkgs.iptables pkgs.nftables pkgs.coreutils pkgs.gnused ]}:$PATH
     set -eu
@@ -263,23 +327,43 @@ EOF
 
   interfaces = lib.attrNames cfg.interfaces;
   isolations = lib.imap0
-    (index: iface: mkIsolation index iface cfg.interfaces.${iface})
+    (index: iface:
+      let rules = cfg.interfaces.${iface}; in
+      if cfg.mode == "whitelist"
+      then mkWhitelist index iface rules
+      else mkBlacklist index iface rules)
     interfaces;
 in
 {
   options.services.lanIsolation = {
-    enable = lib.mkEnableOption "per-interface LAN isolation with L2/L3 exception rules";
+    enable = lib.mkEnableOption "per-interface LAN policy with L2/L3 rules";
+
+    mode = lib.mkOption {
+      type = lib.types.enum [ "blacklist" "whitelist" ];
+      default = "blacklist";
+      description = ''
+        How the rules in {option}`services.lanIsolation.interfaces` are
+        interpreted.
+
+        `blacklist`: the interface is isolated to the gateway by default and
+        each rule allows its MAC/IP/ports.
+
+        `whitelist`: the interface allows everything by default and each rule
+        denies its MAC/IP/ports.
+      '';
+    };
 
     interfaces = lib.mkOption {
       type = lib.types.attrsOf (lib.types.listOf ruleType);
       default = { };
       description = ''
-        Interfaces to isolate from the rest of the LAN. The attribute name is
-        the interface name; every listed interface is isolated, even when its
-        rule list is empty (then only the gateway is allowed). Each rule
-        allows L2 frames from the MAC, and new L3 connections from the IP to
-        the local destination port, optionally matching the source port.
-        Replies pass statefully; new outbound connections stay blocked.
+        Interfaces governed by {option}`services.lanIsolation.mode`. The
+        attribute name is the interface name. In blacklist mode every listed
+        interface is isolated even when its rule list is empty (then only the
+        gateway is allowed); in whitelist mode an empty list leaves the
+        interface open. Each rule matches an L2 source MAC and a new L3
+        connection from an IP to a local destination port, optionally matching
+        the source port.
       '';
     };
   };
