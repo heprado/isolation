@@ -1,5 +1,5 @@
 {
-  description = "NixOS per-interface LAN isolation with L2 MAC and L3 port exceptions";
+  description = "NixOS per-interface LAN isolation with allowlist/denylist rules and FQDN blocking";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -8,8 +8,9 @@
       forAllSystems = nixpkgs.lib.genAttrs nixpkgs.lib.systems.flakeExposed;
     in
     {
-      # NixOS module. Use lan-isolation.nixosModules.default.
+      # NixOS module. Use isolation.nixosModules.default.
       nixosModules.default = import ./module.nix;
+      nixosModules.isolation = self.nixosModules.default;
       nixosModules.lan-isolation = self.nixosModules.default;
       nixosModules.lanIsolation = self.nixosModules.default;
 
@@ -25,6 +26,7 @@
                 networking.firewall.backend = "iptables";
                 services.lanIsolation = {
                   enable = true;
+                  blockedFqdns = [ "example.com" "example.net" ];
                   interfaces = {
                     "enp12s0" = [
                       {
@@ -50,6 +52,12 @@
           };
         in
         {
+          fqdn-hosts = pkgs.runCommand "lan-isolation-fqdn-hosts" { } ''
+            cat ${nixpkgs.lib.concatStringsSep " " evaluated.config.networking.hostFiles} > $out
+            grep -qx '0.0.0.0 example.com' $out
+            grep -qx ':: example.com' $out
+          '';
+
           module-eval = pkgs.writeText
             "lan-isolation-firewall-extra-commands"
             evaluated.config.networking.firewall.extraCommands;

@@ -353,6 +353,17 @@ in
       '';
     };
 
+    blockedFqdns = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = ''
+        Fully qualified domain names to block host-wide by pointing them at
+        `0.0.0.0` and `::` in `/etc/hosts`. This is independent of the
+        interface rules. `/etc/hosts` has no wildcard support, so subdomains
+        must be listed individually.
+      '';
+    };
+
     interfaces = lib.mkOption {
       type = lib.types.attrsOf (lib.types.listOf ruleType);
       default = { };
@@ -369,6 +380,15 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    networking.hostFiles = lib.optionals (cfg.blockedFqdns != [ ]) [
+      (pkgs.writeText "lan-isolation-blocked-fqdns" (
+        lib.concatMapStrings (fqdn: ''
+          0.0.0.0 ${fqdn}
+          :: ${fqdn}
+        '') cfg.blockedFqdns
+      ))
+    ];
+
     assertions = [
       {
         assertion = config.networking.firewall.enable;

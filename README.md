@@ -1,6 +1,6 @@
-# nixos-lan-isolation
+# isolation
 
-A NixOS module for per-interface L2/L3 LAN rules with two modes:
+A NixOS module for per-interface L2/L3 LAN rules with two modes and host-wide FQDN blocking:
 
 - **allowlist (default):** everything is blocked; the configured rules allow
   specific source MACs/IPs and local ports. The default interface policy is
@@ -10,6 +10,25 @@ A NixOS module for per-interface L2/L3 LAN rules with two modes:
 
 Rules are described by source MAC, source IP, protocol, optional source port
 and local destination port.
+
+## Blocking FQDNs
+
+`services.lanIsolation.blockedFqdns` blocks exact fully qualified domain names
+host-wide by writing `0.0.0.0` and `::` entries into `/etc/hosts`:
+
+```nix
+services.lanIsolation.blockedFqdns = [
+  "linkedin.com"
+  "www.linkedin.com"
+  "x.com"
+  "www.x.com"
+];
+```
+
+This is independent of the interface rules and of the mode. `/etc/hosts` has no
+wildcard support, so subdomains (and CDNs used by the site) must be listed
+individually. It does not stop applications that use a hardcoded IP or bypass
+the system resolver.
 
 In **allowlist** mode, for each configured interface:
 
@@ -52,13 +71,13 @@ Add the flake input and module to a NixOS configuration:
 
 ```nix
 {
-  inputs.lan-isolation.url = "github:heprado/nixos-lan-isolation";
+  inputs.isolation.url = "github:heprado/isolation";
 
-  outputs = { self, nixpkgs, lan-isolation, ... }: {
+  outputs = { self, nixpkgs, isolation, ... }: {
     nixosConfigurations.machine = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
       modules = [
-        lan-isolation.nixosModules.default
+        isolation.nixosModules.default
         {
           services.lanIsolation = {
             enable = true;
